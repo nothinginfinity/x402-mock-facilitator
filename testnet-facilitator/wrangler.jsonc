@@ -1,0 +1,16 @@
+{
+  // Real Base Sepolia USDC facilitator for x402-sub-agent-mcp. Reached only through x402's service binding
+  // (workers_dev and preview URLs are off). RELAYER_PRIVATE_KEY is a Worker secret set by the deploy workflow on the
+  // first deploy and never printed; only its address is shown.
+  "name": "x402-testnet-facilitator",
+  "main": "worker.js",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "vars": {
+    "ALLOWED_PAY_TO": "0x4820fdb3e6482d444c71b5bbc9c15fa24e356bbb",
+    "MAX_VALUE_ATOMIC": "1000000",
+    "RPC_URLS": "https://sepolia.base.org,https://base-sepolia-rpc.publicnode.com"
+  }
+}
