@@ -5,10 +5,16 @@ name: Deploy x402-testnet-facilitator (manual)
 # already exists it is never read, rotated or overwritten.
 on:
   workflow_dispatch: {}
+  # Also from the working branch, only for a commit whose message says DEPLOY-TESTNET-FACILITATOR (manual dispatch
+  # needs the workflow on the default branch first).
+  push:
+    branches: [claude/slop-talk-mobile-test-gcgb65]
+    paths: ['testnet-facilitator/**', '.github/workflows/deploy-testnet-facilitator.yml']
 permissions:
   contents: read
 jobs:
   deploy:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, 'DEPLOY-TESTNET-FACILITATOR')
     runs-on: ubuntu-latest
     defaults:
       run:
