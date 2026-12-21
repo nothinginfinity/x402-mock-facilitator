@@ -8,8 +8,14 @@
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
   "preview_urls": false,
+  // X402_DB: x402-sub-agent-mcp's own database, read only (agent_wallets), so any active Slop Talk wallet ("slop-"
+  // agent ids) can be paid. Jared 2026-12-21: "Allow every wallet".
+  "d1_databases": [
+    { "binding": "X402_DB", "database_name": "x402-sub-agent-db", "database_id": "9db1fe16-7097-445e-8d7e-d37e12695374" }
+  ],
   "vars": {
     "ALLOWED_PAY_TO": "0x4820fdb3e6482d444c71b5bbc9c15fa24e356bbb",
+    "ALLOWED_AGENT_PREFIX": "slop-",
     "MAX_VALUE_ATOMIC": "1000000",
     "RPC_URLS": "https://sepolia.base.org,https://base-sepolia-rpc.publicnode.com"
   }

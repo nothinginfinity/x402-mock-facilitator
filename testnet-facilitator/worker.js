@@ -1,7 +1,7 @@
 // x402-testnet-facilitator
 //
 // A REAL x402 facilitator for Base Sepolia USDC only. /verify checks an EIP-3009 TransferWithAuthorization (signature,
-// time window, payee allow-list, amount cap, payer balance, authorization not yet used). /settle submits
+// time window, payee allow-list or Slop Talk wallet, amount cap, payer balance, authorization not yet used). /settle submits
 // USDC.transferWithAuthorization on chain from a relayer key we hold and fund, and waits for the receipt.
 //
 // Why it exists: the public x402.org facilitator's relayer ran out of Base Sepolia ETH on 2026-12-04, so every settle
@@ -14,14 +14,18 @@
 //  - a send whose fate is unknown          -> HTTP 502                                               (uncertain)
 //  - confirmed                             -> success:true, transaction + txHash
 //
-// Config: RELAYER_PRIVATE_KEY (secret), ALLOWED_PAY_TO (comma list), MAX_VALUE_ATOMIC, RPC_URLS (comma list).
+// Config: RELAYER_PRIVATE_KEY (secret), ALLOWED_PAY_TO (comma list), MAX_VALUE_ATOMIC, RPC_URLS (comma list),
+// ALLOWED_AGENT_PREFIX and the X402_DB binding (2026-12-21, Jared: "Allow every wallet"): besides ALLOWED_PAY_TO, a payee
+// may be any ACTIVE Base Sepolia USDC wallet in x402-sub-agent-mcp's own agent_wallets table whose agent_id starts with
+// ALLOWED_AGENT_PREFIX ("slop-": every wallet Slop Talk made). The table is only read. Without the binding or the
+// prefix, only ALLOWED_PAY_TO is paid, as before.
 // Deployed with workers_dev off: x402 reaches it only through a service binding.
 
 import { verifyTypedData, createPublicClient, createWalletClient, http, fallback, parseSignature, isAddress, getAddress } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { baseSepolia } from 'viem/chains';
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.2.0';
 export const WORKER = 'x402-testnet-facilitator';
 export const NETWORK = 'base-sepolia';
 export const CHAIN_ID = 84532;
@@ -52,10 +56,27 @@ export function configFrom(env) {
   const allowed = String(env.ALLOWED_PAY_TO || '').split(',').map(s => s.trim()).filter(Boolean);
   const max = UINT_RE.test(String(env.MAX_VALUE_ATOMIC || '')) ? BigInt(env.MAX_VALUE_ATOMIC) : DEFAULT_MAX_VALUE;
   const rpcs = String(env.RPC_URLS || '').split(',').map(s => s.trim()).filter(u => /^https:\/\//.test(u));
-  return { allowedPayTo: new Set(allowed.filter(isAddress).map(a => a.toLowerCase())), maxValue: max, rpcs: rpcs.length ? rpcs : DEFAULT_RPCS };
+  const prefix = String(env.ALLOWED_AGENT_PREFIX || '').trim();
+  return { allowedPayTo: new Set(allowed.filter(isAddress).map(a => a.toLowerCase())), maxValue: max, rpcs: rpcs.length ? rpcs : DEFAULT_RPCS,
+    agentPrefix: AGENT_PREFIX_RE.test(prefix) ? prefix : '' };
 }
 
 const invalid = reason => ({ isValid: false, invalidReason: reason });
+const AGENT_PREFIX_RE = /^[a-z0-9][a-z0-9-]{0,31}-$/;
+
+// Is `to` a payee? The fixed allow-list first, then an active wallet in x402's agent_wallets with the allowed agent_id
+// prefix. Read only; an error while reading refuses the payment (nothing is sent).
+export async function payeeAllowed(to, deps) {
+  const { cfg, walletDb } = deps;
+  const addr = String(to).toLowerCase();
+  if (cfg.allowedPayTo.has(addr)) return { ok: true, via: 'allow_list' };
+  if (!walletDb || !cfg.agentPrefix) return { ok: false, reason: 'pay_to_not_allowed' };
+  try {
+    const row = await walletDb.prepare("SELECT agent_id FROM agent_wallets WHERE lower(wallet_address)=? AND status='active' AND network=? AND asset='USDC' AND substr(agent_id,1,?)=? LIMIT 1")
+      .bind(addr, NETWORK, cfg.agentPrefix.length, cfg.agentPrefix).first();
+    return row ? { ok: true, via: 'agent_wallet' } : { ok: false, reason: 'pay_to_not_allowed' };
+  } catch { return { ok: false, reason: 'pay_to_lookup_failed' }; }
+}
 
 // Everything /verify checks; /settle runs it again right before sending.
 export async function check(body, deps) {
@@ -73,10 +94,11 @@ export async function check(body, deps) {
   if (!UINT_RE.test(String(auth.value)) || !UINT_RE.test(String(auth.validAfter)) || !UINT_RE.test(String(auth.validBefore)) || !UINT_RE.test(String(q.maxAmountRequired))) return invalid('invalid_payload');
   if (!NONCE_RE.test(String(auth.nonce))) return invalid('invalid_nonce');
   if (auth.to.toLowerCase() !== q.payTo.toLowerCase()) return invalid('invalid_exact_evm_payload_recipient_mismatch');
-  if (!cfg.allowedPayTo.has(auth.to.toLowerCase())) return invalid('pay_to_not_allowed');
   const value = BigInt(auth.value);
   if (value <= 0n || value !== BigInt(q.maxAmountRequired)) return invalid('invalid_exact_evm_payload_authorization_value');
   if (value > cfg.maxValue) return invalid('value_above_cap');
+  const payee = await payeeAllowed(auth.to, deps);
+  if (!payee.ok) return invalid(payee.reason);
   const now = BigInt(Math.floor((deps.now ? deps.now() : Date.now()) / 1000));
   if (BigInt(auth.validAfter) > now) return invalid('invalid_exact_evm_payload_authorization_valid_after');
   if (BigInt(auth.validBefore) <= now + BigInt(VALID_BEFORE_MARGIN_S)) return invalid('invalid_exact_evm_payload_authorization_valid_before');
@@ -164,7 +186,7 @@ export async function settle(body, deps) {
 export async function status(deps) {
   const { cfg, publicClient, account } = deps;
   const out = { ok: true, worker: WORKER, version: VERSION, mode: 'testnet_real', network: NETWORK, chain_id: CHAIN_ID, asset: USDC,
-    relayer: account ? account.address : null, allowed_pay_to: [...cfg.allowedPayTo], max_value_atomic: String(cfg.maxValue),
+    relayer: account ? account.address : null, allowed_pay_to: [...cfg.allowedPayTo], allowed_agent_prefix: cfg.agentPrefix || null, agent_wallets_readable: !!(deps.walletDb && cfg.agentPrefix), max_value_atomic: String(cfg.maxValue),
     supported: [{ scheme: 'exact', network: NETWORK }] };
   if (!account) return { ...out, ok: false, error: 'relayer_not_configured' };
   try {
@@ -184,7 +206,7 @@ export function depsFromEnv(env) {
   const key = String(env.RELAYER_PRIVATE_KEY || '');
   const account = /^0x[0-9a-fA-F]{64}$/.test(key) ? privateKeyToAccount(key) : null;
   const walletClient = account ? createWalletClient({ account, chain: baseSepolia, transport }) : null;
-  return { cfg, publicClient, walletClient, account };
+  return { cfg, publicClient, walletClient, account, walletDb: env.X402_DB || null };
 }
 
 export async function handle(req, deps) {

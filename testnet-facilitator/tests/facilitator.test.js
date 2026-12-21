@@ -4,7 +4,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { privateKeyToAccount, generatePrivateKey } from 'viem/accounts';
-import { check, settle, status, handle, configFrom, classifySendError, USDC, CHAIN_ID } from '../worker.js';
+import { check, settle, status, handle, configFrom, classifySendError, payeeAllowed, depsFromEnv, USDC, CHAIN_ID } from '../worker.js';
+import { DatabaseSync } from 'node:sqlite';
 
 const payer = privateKeyToAccount(generatePrivateKey());
 const relayer = privateKeyToAccount(generatePrivateKey());
@@ -130,4 +131,62 @@ test('status: relayer balance, settles left, low-balance warning; routing', asyn
 test('config: only valid addresses, https RPCs, numeric cap', () => {
   const c = configFrom({ ALLOWED_PAY_TO: `${PLATFORM}, not-an-address`, MAX_VALUE_ATOMIC: 'lots', RPC_URLS: 'http://insecure, https://ok.example' });
   assert.deepEqual([...c.allowedPayTo], [PLATFORM]);assert.equal(c.maxValue, 1_000_000n);assert.deepEqual(c.rpcs, ['https://ok.example']);
+});
+
+// ---- Slop Talk wallets as payees (2026-12-21, Jared: "Allow every wallet") ----
+// A stand-in for x402-sub-agent-mcp's D1 (agent_wallets, as in its migration 0001), behind the D1 API the Worker uses.
+function walletDb(rows, { down = false } = {}) {
+  const db = new DatabaseSync(':memory:');
+  db.exec("CREATE TABLE agent_wallets (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, wallet_address TEXT NOT NULL, network TEXT NOT NULL, asset TEXT NOT NULL DEFAULT 'USDC', status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)");
+  rows.forEach((r, i) => db.prepare('INSERT INTO agent_wallets VALUES (?,?,?,?,?,?,?,?)').run('w' + i, r.agent, r.addr, r.network || 'base-sepolia', r.asset || 'USDC', r.status || 'active', 't', 't'));
+  const writes = [];
+  return { writes, prepare(sql) { if (down) throw new Error('D1 unavailable'); if (!/^\s*SELECT/i.test(sql)) writes.push(sql); return { bind: (...a) => ({ first: async () => db.prepare(sql).get(...a) ?? null }) }; } };
+}
+const SLOP = '0x52f2f0d443585fe335b4253a55ca1cd5b2c1eff8', OTHER = '0x07e733df670746ddc0918fe17994087b6accd35e', OLD = '0xbb8e196a59a43dbbb60ec25320ea4e135e808dc7';
+const ROWS = [{ agent: 'slop-chief-of-code-agent', addr: SLOP }, { agent: 'oauth-2b910ac9', addr: OTHER }, { agent: 'slop-old-agent', addr: OLD, status: 'archived' },
+  { agent: 'slop-mainnet-agent', addr: '0x' + '9'.repeat(40), network: 'base' }];
+const slopCfg = configFrom({ ALLOWED_PAY_TO: PLATFORM, MAX_VALUE_ATOMIC: '1000000', ALLOWED_AGENT_PREFIX: 'slop-' });
+
+test('payees: any active Slop Talk wallet (slop- agent id) on Base Sepolia, plus the allow-list; nothing else', async () => {
+  const db = walletDb(ROWS);
+  const deps = { ...chain().deps, cfg: slopCfg, walletDb: db };
+  assert.deepEqual(await payeeAllowed(PLATFORM, deps), { ok: true, via: 'allow_list' });
+  assert.deepEqual(await payeeAllowed(SLOP, deps), { ok: true, via: 'agent_wallet' });
+  assert.deepEqual(await payeeAllowed(SLOP.toUpperCase().replace('0X', '0x'), deps), { ok: true, via: 'agent_wallet' }, 'address case does not matter');
+  assert.equal((await payeeAllowed(OTHER, deps)).ok, false, 'an x402 wallet that is not Slop Talk\'s');
+  assert.equal((await payeeAllowed(OLD, deps)).ok, false, 'an archived Slop Talk wallet');
+  assert.equal((await payeeAllowed('0x' + '9'.repeat(40), deps)).ok, false, 'a wallet on another network');
+  assert.equal((await payeeAllowed('0x' + '1'.repeat(40), deps)).reason, 'pay_to_not_allowed');
+  assert.deepEqual(db.writes, [], 'the wallet table is only read');
+  // A full verify and settle to a Slop Talk wallet: paid once, to that wallet.
+  const c = chain();const d2 = { ...c.deps, cfg: slopCfg, walletDb: db };
+  assert.deepEqual(await check(await payment({ to: SLOP }), d2), { isValid: true, payer: payer.address });
+  const r = await settle(await payment({ to: SLOP }), d2);
+  assert.equal(r.body.success, true);assert.equal(c.st.sent.length, 1);assert.equal(c.st.sent[0].args[1].toLowerCase(), SLOP);
+  // The cap still holds for Slop Talk wallets.
+  assert.equal((await check(await payment({ to: SLOP, value: '2000000' }), d2)).invalidReason, 'value_above_cap');
+});
+
+test('payees: without the binding or the prefix, only the allow-list is paid; a failed read refuses (nothing sent)', async () => {
+  const db = walletDb(ROWS);
+  const noDb = { ...chain().deps, cfg: slopCfg, walletDb: null };
+  assert.equal((await check(await payment({ to: SLOP }), noDb)).invalidReason, 'pay_to_not_allowed');
+  const noPrefix = { ...chain().deps, cfg, walletDb: db };
+  assert.equal((await check(await payment({ to: SLOP }), noPrefix)).invalidReason, 'pay_to_not_allowed');
+  assert.equal(configFrom({ ALLOWED_AGENT_PREFIX: '%' }).agentPrefix, '', 'a prefix like % (match anything) is ignored');
+  assert.equal(configFrom({ ALLOWED_AGENT_PREFIX: 'slop' }).agentPrefix, '', 'the prefix must end in -');
+  assert.equal(configFrom({ ALLOWED_AGENT_PREFIX: 'slop-' }).agentPrefix, 'slop-');
+  const c = chain();const down = { ...c.deps, cfg: slopCfg, walletDb: walletDb(ROWS, { down: true }) };
+  assert.equal((await check(await payment({ to: SLOP }), down)).invalidReason, 'pay_to_lookup_failed');
+  const r = await settle(await payment({ to: SLOP }), down);
+  assert.equal(r.status, 200);assert.equal(r.body.success, false);assert.equal(r.body.transaction, '');assert.equal(c.st.sent.length, 0);
+  // The allow-list still works when the table can't be read.
+  assert.equal((await check(await payment(), down)).isValid, true);
+});
+
+test('payees: depsFromEnv binds X402_DB and status shows the prefix', async () => {
+  const d = depsFromEnv({ ALLOWED_PAY_TO: PLATFORM, ALLOWED_AGENT_PREFIX: 'slop-', X402_DB: walletDb(ROWS) });
+  assert.ok(d.walletDb);assert.equal(d.cfg.agentPrefix, 'slop-');
+  const st = await status({ ...chain().deps, cfg: slopCfg, walletDb: walletDb(ROWS) });
+  assert.equal(st.allowed_agent_prefix, 'slop-');assert.equal(st.agent_wallets_readable, true);
 });

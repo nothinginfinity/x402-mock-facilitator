@@ -6,7 +6,7 @@ It replaces the public `x402.org/facilitator` for `x402-sub-agent-mcp`. That ser
 
 ## Safety limits (all enforced in code)
 - **Chain and asset:** Base Sepolia (chain 84532) and the Circle test USDC contract (`0x036C…CF7e`) only. There is no mainnet setting.
-- **Payee:** only addresses in `ALLOWED_PAY_TO`. Today that's the Slop Talk platform wallet.
+- **Payee:** an address in `ALLOWED_PAY_TO` (the Slop Talk platform wallet), or any **active** Base Sepolia USDC wallet in x402-sub-agent-mcp's own `agent_wallets` table whose `agent_id` starts with `ALLOWED_AGENT_PREFIX` (`slop-`: every wallet Slop Talk made). The table is read through the `X402_DB` binding and never written. If it can't be read, the payment is refused with `pay_to_lookup_failed` and nothing is sent. Without the binding or the prefix, only `ALLOWED_PAY_TO` is paid.
 - **Amount:** at most `MAX_VALUE_ATOMIC` (1 USDC), and the amount must exactly equal `maxAmountRequired`.
 - **Checks before any gas is spent:**
   - the signature, against the USDC EIP-712 domain;
