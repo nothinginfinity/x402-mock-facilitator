@@ -30,3 +30,6 @@ It replaces the public `x402.org/facilitator` for `x402-sub-agent-mcp`. That ser
 - **Fund:** send Base Sepolia **ETH**, not USDC, to the relayer address. One settle costs about 4e-7 ETH at 0.006 gwei, so 0.01 ETH covers more than 20,000.
 - **Monitor:** `/status`, reached through x402's binding, shows the relayer balance, an estimate of settles left, and `low_balance` below 200.
 - **Tests:** `npm install && npm test`.
+
+## Changes
+- 0.2.0 (2026-12-21, Jared: "Allow every wallet", released on his "Release it"): payees may also be active Slop Talk wallets (`slop-` agent ids in x402's `agent_wallets`, read through `X402_DB`). Rollback: version 7334b522.
